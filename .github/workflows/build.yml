@@ -1,0 +1,91 @@
+name: Build AurixHub
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Works whether the project is in the repo root, inside a subfolder (e.g. aurixhub/), or still packed in a .zip
+      # in the repo root (GitHub's web upload does not unpack zips): the newest-named zip is unpacked into _unzipped.
+      - name: Locate Gradle project
+        id: proj
+        run: |
+          f=$(find . -maxdepth 3 -name settings.gradle -not -path './.git/*' | head -n1)
+          if [ -z "$f" ]; then
+            z=$(find . -maxdepth 1 -name '*.zip' | sort -V | tail -n1)
+            if [ -n "$z" ]; then
+              echo "No settings.gradle in the repo, unpacking $z into _unzipped"
+              rm -rf _unzipped && mkdir _unzipped && unzip -q "$z" -d _unzipped
+              f=$(find _unzipped -maxdepth 3 -name settings.gradle | head -n1)
+            fi
+          fi
+          if [ -z "$f" ]; then
+            echo "::error::No settings.gradle found. Upload the mod files (build.gradle, settings.gradle, src/) to the repo."
+            ls -R . | head -50
+            exit 1
+          fi
+          echo "dir=$(dirname "$f")" >> "$GITHUB_OUTPUT"
+          echo "Project dir: $(dirname "$f")"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      # No wrapper in the repo, so Gradle is installed by the action.
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.2.1
+
+      - name: Build
+        id: build
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          set -o pipefail
+          gradle build --stacktrace --console=plain 2>&1 | tee build.log
+
+      # On a failed build: the compiler errors (file:line: error: ...) and Gradle's reason, short enough to copy.
+      # They appear on the run's Summary page and in the log of this step; the whole log is also uploaded as "build-log".
+      - name: Show why the build failed
+        if: failure()
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          [ -f build.log ] || { echo "no build.log (the failure was before the Build step)"; exit 0; }
+          {
+            echo '### Compiler errors'
+            echo '```'
+            grep -E -A3 "error:" build.log | head -150
+            echo '```'
+            echo '### What went wrong'
+            echo '```'
+            grep -E -A12 "What went wrong" build.log | head -40
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ steps.proj.outputs.dir }}/build.log
+          if-no-files-found: ignore
+
+      - name: Upload jar (game jar only, no sources jar)
+        uses: actions/upload-artifact@v4
+        with:
+          name: aurixhub-jar
+          path: |
+            ${{ steps.proj.outputs.dir }}/build/libs/*.jar
+            !${{ steps.proj.outputs.dir }}/build/libs/*-sources.jar
+          if-no-files-found: error
